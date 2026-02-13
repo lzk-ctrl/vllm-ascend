@@ -123,6 +123,9 @@ import sys
 import threading
 import time
 import uuid
+import subprocess
+import signal
+import csv 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, List, Tuple, Dict
@@ -131,6 +134,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from vllm.logger import init_logger
+from cluster_manager import ClusterManager,VLLMInstance
 
 logger = init_logger(__name__)
 
@@ -154,11 +158,11 @@ class ServerState:
     def __init__(self, host, port):
         self.host = host
         self.port = port
-        self.url = f'http://{host}:{port}/v1'
+        self.url = f'http://{host}:{port}'
         try:
             ip = ipaddress.ip_address(self.host)
             if isinstance(ip, ipaddress.IPv6Address):
-                self.url = f'http://[{host}]:{port}/v1'
+                self.url = f'http://[{host}]:{port}'
         except Exception:
             pass
         self.client = httpx.AsyncClient(timeout=None,
@@ -171,6 +175,7 @@ class ServerState:
         self.active_requests = 0  # Number of active requests
         self.aborted_requests = set()  # Track aborted requests
         # Removed individual server lock - will use global locks instead
+        self.status = "working"
 
     def __eq__(self, other):
         self_host = self.host.replace("localhost", "0.0.0.0").replace("127.0.0.1", "0.0.0.0")
@@ -183,6 +188,9 @@ class ServerState:
 
     def __repr__(self):
         return f"{self.host}:{self.port}"
+
+
+cluster_manager = None
 
 
 class ProxyState:
@@ -399,14 +407,18 @@ class NodeListener:
     def __init__(self, proxy):
         self.proxy_state = proxy
         self.waiting_nodes: Dict[str, Tuple[str, Any, int]] = {}
-        self.listening_thread = threading.Thread(target=self._node_listener, daemon=True)
-        self.listening_thread.start()
+        self.listener_task = asyncio.create_task(self._node_listener())
 
-    def _node_listener(self) -> None:
+    async def _node_listener(self) -> None:
+        logger.info("NodeListener task started.")
         while True:
+            # Use list() to copy keys to avoid modifying the dictionary during iteration
             for node, (instance_type, server, check_times) in list(self.waiting_nodes.items()):
-                is_valid = asyncio.run(self.check_instance_status(server.client))
                 print(f"Checking instance {node}...")
+                
+                # Change: await directly; do not use asyncio.run()
+                is_valid = await self.check_instance_status(server.client)
+                
                 check_times += 1
                 if is_valid:
                     if instance_type == InstanceType.PREFILL:
@@ -414,24 +426,40 @@ class NodeListener:
                     else:
                         self.proxy_state.add_decoders([server])
                     self.waiting_nodes.pop(node)
-                elif check_times == global_args.max_waiting_retries:
-                    print(f"Instance {node} was not added to the proxy.")
+                elif check_times >= global_args.max_waiting_retries:
+                    print(f"Instance {node} timeout. It was not added to the proxy.")
                     self.waiting_nodes.pop(node)
                 else:
                     self.waiting_nodes[node] = (instance_type, server, check_times)
-            time.sleep(global_args.waiting_retry_interval)
+            
+            # Change: use await asyncio.sleep instead of time.sleep
+            await asyncio.sleep(global_args.waiting_retry_interval)
+
+    async def stop(self):
+        """Stop the listener task"""
+        if self.listener_task:
+            self.listener_task.cancel()
+            try:
+                await self.listener_task
+            except asyncio.CancelledError:
+                pass
 
     @staticmethod
     async def check_instance_status(client: httpx.AsyncClient) -> bool:
-        endpoint = "/models"
+        endpoint = "/v1/models"
         headers = {
             "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"
         }
         try:
+            # The client is created in the main loop; awaiting it directly is safe
             response = await client.get(endpoint, headers=headers)
-            response.raise_for_status()
-            return True
+            if response.status_code == 200:
+                return True
+            return False
         except (httpx.RequestError, httpx.HTTPStatusError):
+            return False
+        except Exception as e:
+            # 捕获其他可能的连接错误，避免 crash
             return False
 
 
@@ -439,6 +467,14 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", type=str, default="localhost")
+    parser.add_argument("--model-path", type=str, required=True, 
+                        help="Path to the model weights")
+    parser.add_argument("--visible-devices", type=int, nargs="+", default=[0, 1, 2, 3],
+                        help="List of NPU device IDs available for the pool")
+    parser.add_argument("--prefill-threshold", type=int, default=3000,
+                        help="Active tokens threshold to scale out prefillers")
+    parser.add_argument("--decode-threshold", type=int, default=5000, # Decode usually handles more
+                        help="Active tokens threshold to scale out decoders")
     parser.add_argument("--prefiller-hosts",
                         type=str,
                         nargs="+",
@@ -463,7 +499,7 @@ def parse_args():
         help="Base delay (seconds) for exponential backoff retries")
     parser.add_argument("--max-waiting-retries",
                         type=int,
-                        default=3,
+                        default=1000,
                         help="Maximum number of retries for waiting nodes to be started")
     parser.add_argument(
         "--waiting-retry-interval",
@@ -486,16 +522,46 @@ def parse_args():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global proxy_state
-    proxy_state = ProxyState(global_args.prefiller_instances,
-                             global_args.decoder_instances)
-    print(
-        f"Initialized {len(proxy_state.prefillers)} prefill clients and {len(proxy_state.decoders)} decode clients."
-    )
+    global cluster_manager
+
+    cluster_manager = ClusterManager(global_args, InstanceType) 
+
+    initial_prefill_servers, initial_decode_servers = await cluster_manager.start_initial_cluster()
+    
+    # Initialize ProxyState (this will start the NodeListener coroutine internally)
+    proxy_state = ProxyState([], [])
+    
+    # Add instances to the waiting queue
+    await proxy_state.add_instances(InstanceType.PREFILL, initial_prefill_servers)
+    await proxy_state.add_instances(InstanceType.DECODE, initial_decode_servers)
+
+    # Start cluster scaling monitor
+    monitor_task = asyncio.create_task(cluster_manager.monitor_and_scale(proxy_state))
+    
+    print(f"Proxy launched. Watching for instances to come online...")
+    
     yield
+    
+    print("Shutting down proxy...")
+    
+    # 1. Stop the scaling monitor
+    monitor_task.cancel()
+    
+    # 2. Stop node listener (new cleanup step)
+    if proxy_state and proxy_state.node_listener:
+        await proxy_state.node_listener.stop()
+
+    print("Shutting down backend instances...")
+    
+    # 3. Close http clients
     for p in proxy_state.prefillers:
         await p.client.aclose()
     for d in proxy_state.decoders:
         await d.client.aclose()
+        
+    # 4. Terminate vLLM subprocesses
+    for instance in cluster_manager.instances:
+        instance.stop()
 
 
 async def listen_for_disconnect(request: Request) -> None:
@@ -861,13 +927,13 @@ def trans_instances(instances: List[str]) -> List[ServerState]:
 @app.post("/v1/completions")
 @with_cancellation
 async def handle_completions(request: Request):
-    return await _handle_completions("/completions", request)
+    return await _handle_completions("/v1/completions", request)
 
 
 @app.post("/v1/chat/completions")
 @with_cancellation
 async def handle_chat_completions(request: Request):
-    return await _handle_completions("/chat/completions", request)
+    return await _handle_completions("/v1/chat/completions", request)
 
 
 @app.get("/healthcheck")
