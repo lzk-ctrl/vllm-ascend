@@ -412,11 +412,11 @@ class NodeListener:
     async def _node_listener(self) -> None:
         logger.info("NodeListener task started.")
         while True:
-            # Use list() to copy keys to avoid modifying the dictionary during iteration
+            # 使用 list() 复制 keys 以避免在遍历时修改字典报错
             for node, (instance_type, server, check_times) in list(self.waiting_nodes.items()):
                 print(f"Checking instance {node}...")
                 
-                # Change: await directly; do not use asyncio.run()
+                # 修改点：直接 await，不要用 asyncio.run()
                 is_valid = await self.check_instance_status(server.client)
                 
                 check_times += 1
@@ -432,11 +432,11 @@ class NodeListener:
                 else:
                     self.waiting_nodes[node] = (instance_type, server, check_times)
             
-            # Change: use await asyncio.sleep instead of time.sleep
+            # 修改点：使用 await asyncio.sleep 代替 time.sleep
             await asyncio.sleep(global_args.waiting_retry_interval)
 
     async def stop(self):
-        """Stop the listener task"""
+        """停止监听任务"""
         if self.listener_task:
             self.listener_task.cancel()
             try:
@@ -451,7 +451,7 @@ class NodeListener:
             "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"
         }
         try:
-            # The client is created in the main loop; awaiting it directly is safe
+            # 这里的 client 是在主循环创建的，直接 await 是安全的
             response = await client.get(endpoint, headers=headers)
             if response.status_code == 200:
                 return True
@@ -528,14 +528,14 @@ async def lifespan(app: FastAPI):
 
     initial_prefill_servers, initial_decode_servers = await cluster_manager.start_initial_cluster()
     
-    # Initialize ProxyState (this will start the NodeListener coroutine internally)
+    # 初始化 ProxyState (内部会启动 NodeListener 协程)
     proxy_state = ProxyState([], [])
     
-    # Add instances to the waiting queue
+    # 添加实例到等待队列
     await proxy_state.add_instances(InstanceType.PREFILL, initial_prefill_servers)
     await proxy_state.add_instances(InstanceType.DECODE, initial_decode_servers)
 
-    # Start cluster scaling monitor
+    # 启动集群扩容监控
     monitor_task = asyncio.create_task(cluster_manager.monitor_and_scale(proxy_state))
     
     print(f"Proxy launched. Watching for instances to come online...")
@@ -544,22 +544,22 @@ async def lifespan(app: FastAPI):
     
     print("Shutting down proxy...")
     
-    # 1. Stop the scaling monitor
+    # 1. 停止扩容监控
     monitor_task.cancel()
     
-    # 2. Stop node listener (new cleanup step)
+    # 2. 停止节点监听 (这是新增的清理步骤)
     if proxy_state and proxy_state.node_listener:
         await proxy_state.node_listener.stop()
 
     print("Shutting down backend instances...")
     
-    # 3. Close http clients
+    # 3. 关闭 http client
     for p in proxy_state.prefillers:
         await p.client.aclose()
     for d in proxy_state.decoders:
         await d.client.aclose()
         
-    # 4. Terminate vLLM subprocesses
+    # 4. 杀死 vLLM 子进程
     for instance in cluster_manager.instances:
         instance.stop()
 
